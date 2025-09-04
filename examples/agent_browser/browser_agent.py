@@ -90,15 +90,85 @@ async def browser_agent_post_acting_clean_content(
     if len(mem_msgs) == 0:
         return
     last_output_msg = mem_msgs[-1]
-    for i, b in enumerate(last_output_msg.content):
-        if b["type"] == "tool_result":
-            for j, return_json in enumerate(b.get("output", [])):
-                if isinstance(return_json, dict) and "text" in return_json:
-                    last_output_msg.content[i]["output"][j][
-                        "output"
-                    ] = self._filter_execution_text(return_json["text"])
-    await self.memory.delete(mem_length - 1)
-    await self.memory.add(last_output_msg)
+    
+    # Process content blocks correctly using get_content_blocks
+    tool_result_blocks = last_output_msg.get_content_blocks("tool_result")
+    if not tool_result_blocks:
+        return
+    
+    # Create modified blocks by processing the output content
+    modified_blocks = []
+    for block in tool_result_blocks:
+        if isinstance(block, dict) and block.get("type") == "tool_result":
+            output = block.get("output")
+            if isinstance(output, list):
+                # Process list of content blocks
+                modified_output = []
+                for item in output:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        # Clean the text content
+                        if "text" in item:
+                            modified_item = {
+                                "type": "text",
+                                "text": self._filter_execution_text(item["text"])
+                            }
+                            modified_output.append(modified_item)
+                        else:
+                            modified_output.append(item)
+                    else:
+                        modified_output.append(item)
+                # Create new block with modified output
+                new_block = {
+                    "type": "tool_result",
+                    "id": block.get("id", ""),
+                    "name": block.get("name", ""),
+                    "output": modified_output
+                }
+                modified_blocks.append(new_block)
+            elif isinstance(output, str):
+                # Process string output directly
+                new_block = {
+                    "type": "tool_result",
+                    "id": block.get("id", ""),
+                    "name": block.get("name", ""),
+                    "output": self._filter_execution_text(output)
+                }
+                modified_blocks.append(new_block)
+            else:
+                modified_blocks.append(block)
+        else:
+            modified_blocks.append(block)
+    
+    # If we modified any blocks, update the message content
+    if modified_blocks:
+        # Get all content blocks and replace tool_result blocks
+        all_blocks = last_output_msg.get_content_blocks()
+        new_content = []
+        
+        for block in all_blocks:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                # Replace with modified version if available
+                found_replacement = False
+                for mod_block in modified_blocks:
+                    if (mod_block.get("id") == block.get("id") and 
+                        mod_block.get("name") == block.get("name")):
+                        new_content.append(mod_block)
+                        found_replacement = True
+                        break
+                if not found_replacement:
+                    new_content.append(block)
+            else:
+                new_content.append(block)
+        
+        # Create new message with modified content
+        new_msg = Msg(
+            name=last_output_msg.name,
+            content=new_content,
+            role="assistant",  # Use explicit role type
+        )
+        
+        await self.memory.delete(mem_length - 1)
+        await self.memory.add(new_msg)
 
 
 class BrowserAgent(ReActAgent):
@@ -265,7 +335,11 @@ class BrowserAgent(ReActAgent):
         )
         snapshot_str = ""
         async for chunk in snapshot_response:
-            snapshot_str = chunk.content[0]["text"]
+            # ToolResponse has a content field with list of content blocks
+            for content_block in chunk.content:
+                if isinstance(content_block, dict) and content_block.get("type") == "text":
+                    if "text" in content_block:
+                        snapshot_str += content_block["text"]
 
         msg_observe = Msg(
             "user",
@@ -333,13 +407,24 @@ class BrowserAgent(ReActAgent):
         # Call the model to generate the summary
         res = await self.model(prompt)
 
-        # Handle response
+        # Handle response - the result type depends on whether streaming is enabled
         summary_text = ""
-        if self.model.stream:
-            async for content_chunk in res:
-                summary_text = content_chunk.content[0]["text"]
+        
+        # For streaming models, res is an AsyncGenerator
+        # For non-streaming models, res is a ChatResponse
+        if hasattr(res, '__aiter__'):
+            # Streaming response - iterate over chunks
+            async for content_chunk in res:  # type: ignore
+                if content_chunk and hasattr(content_chunk, 'content'):
+                    for block in content_chunk.content:
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            summary_text += block.get("text", "")
         else:
-            summary_text = res.content[0]["text"]
+            # Non-streaming response - single ChatResponse object
+            if res and hasattr(res, 'content'):
+                for block in res.content:  # type: ignore
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        summary_text += block.get("text", "")
 
         # Update the memory with the summarized content
         summarized_memory = []
