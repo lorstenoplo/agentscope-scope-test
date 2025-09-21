@@ -18,6 +18,20 @@ from browser_agent import BrowserAgent  # pylint: disable=C0411
 # Load environment variables from .env file
 load_dotenv()
 
+# Initialize Laminar tracking if API key is available
+try:
+    from lmnr import Laminar, Instruments
+    lmnr_api_key = os.getenv("LMNR_PROJECT_API_KEY")
+    if lmnr_api_key:
+        Laminar.initialize(project_api_key=lmnr_api_key, disable_batch=True)
+        print("Laminar tracking initialized")
+    else:
+        print("LMNR_PROJECT_API_KEY not found, skipping Laminar initialization")
+except ImportError:
+    print("Laminar not installed, skipping tracking initialization")
+except Exception as e:
+    print(f"Error initializing Laminar: {e}")
+
 
 def clean_schema_for_gemini(schema):
     """
@@ -79,6 +93,7 @@ class GeminiCompatibleBrowserAgent(BrowserAgent):
     
     async def _reasoning(self):
         """Override the reasoning method to clean tool schemas for Gemini compatibility."""
+        # Properly await the formatter
         prompt = await self.formatter.format(
             msgs=[
                 Msg("system", self.sys_prompt, "system"),
@@ -98,18 +113,29 @@ class GeminiCompatibleBrowserAgent(BrowserAgent):
             tools=cleaned_schemas,
         )
 
-        # Handle output from the model (same as parent class)
+        # Handle output from the model
         interrupted_by_user = False
         msg = None
         try:
             if self.model.stream:
                 msg = Msg(self.name, [], "assistant")
                 async for content_chunk in res:  # type: ignore
-                    msg.content = content_chunk.content
+                    if (content_chunk and 
+                        hasattr(content_chunk, 'content') and 
+                        content_chunk.content is not None):
+                        msg.content = content_chunk.content
                     await self.print(msg, False)
                 await self.print(msg, True)
             else:
-                msg = Msg(self.name, list(res.content), "assistant")  # type: ignore
+                # For non-streaming, res should be a ChatResponse
+                try:
+                    content = getattr(res, 'content', None)
+                    if content is not None:
+                        msg = Msg(self.name, list(content), "assistant")
+                    else:
+                        msg = Msg(self.name, "No response content", "assistant")
+                except Exception:
+                    msg = Msg(self.name, str(res), "assistant")
                 await self.print(msg, True)
 
             return msg
@@ -131,10 +157,11 @@ class GeminiCompatibleBrowserAgent(BrowserAgent):
                     ),
                 ]
 
-            # None will be ignored by the memory
-            await self.memory.add(msg)
+            # Add message to memory if it exists
+            if msg:
+                await self.memory.add(msg)
 
-            # Post-process for user interruption (same as parent class)
+            # Post-process for user interruption
             if interrupted_by_user and msg:
                 tool_use_blocks = msg.get_content_blocks("tool_use")
                 for tool_call in tool_use_blocks:
@@ -178,7 +205,7 @@ async def main() -> None:
             name="BrowserBot",
             model=GeminiChatModel(
                 api_key=gemini_api_key,
-                model_name="gemini-2.5-flash",  # Updated to correct model name
+                model_name="gemini-2.5-flash-lite",
                 stream=True,
             ),
             formatter=GeminiChatFormatter(),

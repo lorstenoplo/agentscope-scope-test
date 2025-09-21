@@ -2,6 +2,7 @@
 """Browser Agent"""
 # pylint: disable=W0212
 
+import os
 import re
 import uuid
 from typing import Optional, Any
@@ -16,7 +17,11 @@ from agentscope.message import (
 )
 from agentscope.model import ChatModelBase
 from agentscope.tool import Toolkit
-from agentscope.token import TokenCounterBase, OpenAITokenCounter
+from agentscope.token import TokenCounterBase, GeminiTokenCounter
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 _BROWSER_AGENT_DEFAULT_SYS_PROMPT = (
     "You are a helpful browser automation assistant. "
@@ -204,8 +209,8 @@ class BrowserAgent(ReActAgent):
         max_iters: int = 50,
         start_url: Optional[str] = "https://www.google.com",
         reasoning_prompt: str = _BROWSER_AGENT_REASONING_PROMPT,
-        token_counter: TokenCounterBase = OpenAITokenCounter("gpt-4o"),
-        max_mem_length: int = 20,
+        token_counter: TokenCounterBase = GeminiTokenCounter(api_key=os.environ.get("GEMINI_API_KEY", ""), model_name="gemini-2.5-flash-lite"),
+        max_mem_length: int = 30,
     ) -> None:
         """Initialize the Browser Agent.
 
@@ -336,10 +341,11 @@ class BrowserAgent(ReActAgent):
         snapshot_str = ""
         async for chunk in snapshot_response:
             # ToolResponse has a content field with list of content blocks
-            for content_block in chunk.content:
-                if isinstance(content_block, dict) and content_block.get("type") == "text":
-                    if "text" in content_block:
-                        snapshot_str += content_block["text"]
+            if chunk and hasattr(chunk, 'content') and chunk.content is not None:
+                for content_block in chunk.content:
+                    if isinstance(content_block, dict) and content_block.get("type") == "text":
+                        if "text" in content_block:
+                            snapshot_str += content_block["text"]
 
         msg_observe = Msg(
             "user",
@@ -396,7 +402,7 @@ class BrowserAgent(ReActAgent):
         )
 
         # Format the prompt for the model
-        prompt = self.formatter.format(
+        prompt = await self.formatter.format(
             msgs=[
                 Msg("system", self.sys_prompt, "system"),
                 *memory_msgs,
@@ -410,21 +416,28 @@ class BrowserAgent(ReActAgent):
         # Handle response - the result type depends on whether streaming is enabled
         summary_text = ""
         
-        # For streaming models, res is an AsyncGenerator
-        # For non-streaming models, res is a ChatResponse
-        if hasattr(res, '__aiter__'):
-            # Streaming response - iterate over chunks
-            async for content_chunk in res:  # type: ignore
-                if content_chunk and hasattr(content_chunk, 'content'):
-                    for block in content_chunk.content:
+        try:
+            # For streaming models, res is an AsyncGenerator
+            # For non-streaming models, res is a ChatResponse
+            if hasattr(res, '__aiter__'):
+                # Streaming response - iterate over chunks
+                async for content_chunk in res:  # type: ignore
+                    if (content_chunk and 
+                        hasattr(content_chunk, 'content') and 
+                        content_chunk.content is not None):
+                        for block in content_chunk.content:
+                            if isinstance(block, dict) and block.get("type") == "text":
+                                summary_text += block.get("text", "")
+            else:
+                # Non-streaming response - single ChatResponse object
+                content = getattr(res, 'content', None)
+                if content is not None:
+                    for block in content:  # type: ignore
                         if isinstance(block, dict) and block.get("type") == "text":
                             summary_text += block.get("text", "")
-        else:
-            # Non-streaming response - single ChatResponse object
-            if res and hasattr(res, 'content'):
-                for block in res.content:  # type: ignore
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        summary_text += block.get("text", "")
+        except Exception as e:
+            print(f"Error processing model response: {e}")
+            summary_text = "Error generating summary"
 
         # Update the memory with the summarized content
         summarized_memory = []
